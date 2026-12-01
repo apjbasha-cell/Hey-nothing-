@@ -115,6 +115,13 @@ jobs:
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
               <uses-permission android:name="android.permission.READ_CONTACTS" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+              <queries>
+                  <intent>
+                      <action android:name="android.speech.RecognitionService" />
+                  </intent>
+              </queries>
 
               <application
                   android:label="Hey Nothing"
@@ -168,7 +175,6 @@ jobs:
               override fun onAccessibilityEvent(event: AccessibilityEvent?) {
                   if (!AutoSend.pending) return
 
-                  // 15 seconds-kulla Send button kidaikkalana give up
                   if (System.currentTimeMillis() - AutoSend.requestedAt > 15000) {
                       AutoSend.pending = false
                       return
@@ -223,6 +229,9 @@ jobs:
           import android.os.Bundle
           import android.provider.ContactsContract
           import android.provider.Settings
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
           import android.view.ViewGroup
           import android.widget.Button
           import android.widget.EditText
@@ -239,10 +248,20 @@ jobs:
               private lateinit var messageInput: EditText
               private lateinit var resultText: TextView
 
-              private val permissionLauncher =
-                  registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-                      if (granted) sendToWhatsApp()
-                      else toast("Contacts permission venum")
+              private var recognizer: SpeechRecognizer? = null
+              private var pendingAction: (() -> Unit)? = null
+
+              private val commandPatterns = listOf(
+                  Regex("^(?:send )?(?:a )?(?:message|text|whatsapp) to (.+?) (?:saying|that|says) (.+)$", RegexOption.IGNORE_CASE),
+                  Regex("^(?:message|text|whatsapp) (.+?) (?:saying|that|says) (.+)$", RegexOption.IGNORE_CASE),
+                  Regex("^tell (\\S+) (?:that )?(.+)$", RegexOption.IGNORE_CASE)
+              )
+
+              private val permissionsLauncher =
+                  registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
+                      if (grants.values.all { it }) pendingAction?.invoke()
+                      else toast("Contacts + Mic permission venum")
+                      pendingAction = null
                   }
 
               override fun onCreate(savedInstanceState: Bundle?) {
@@ -259,24 +278,31 @@ jobs:
                   nameInput = EditText(this).apply { hint = "Contact name (e.g. Amma)" }
                   messageInput = EditText(this).apply { hint = "Message" }
                   val sendButton = Button(this).apply { text = "Send on WhatsApp" }
+                  val micButton = Button(this).apply { text = "Speak command" }
                   val accessButton = Button(this).apply { text = "Enable Auto-send (one time)" }
-                  resultText = TextView(this)
+                  resultText = TextView(this).apply {
+                      text = "Example: message Amma saying I will be late"
+                  }
 
                   layout.addView(nameInput)
                   layout.addView(messageInput)
                   layout.addView(sendButton)
+                  layout.addView(micButton)
                   layout.addView(accessButton)
                   layout.addView(resultText)
                   setContentView(layout)
 
                   sendButton.setOnClickListener {
-                      if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS)
-                          == PackageManager.PERMISSION_GRANTED
-                      ) {
-                          sendToWhatsApp()
-                      } else {
-                          permissionLauncher.launch(Manifest.permission.READ_CONTACTS)
+                      withPermissions {
+                          sendToWhatsApp(
+                              nameInput.text.toString().trim(),
+                              messageInput.text.toString().trim()
+                          )
                       }
+                  }
+
+                  micButton.setOnClickListener {
+                      withPermissions { startListening() }
                   }
 
                   accessButton.setOnClickListener {
@@ -284,11 +310,82 @@ jobs:
                   }
               }
 
-              private fun sendToWhatsApp() {
-                  val name = nameInput.text.toString().trim()
-                  val message = messageInput.text.toString().trim()
+              private fun withPermissions(action: () -> Unit) {
+                  val needed = arrayOf(
+                      Manifest.permission.READ_CONTACTS,
+                      Manifest.permission.RECORD_AUDIO
+                  )
+                  val missing = needed.filter {
+                      ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+                  }
+                  if (missing.isEmpty()) {
+                      action()
+                  } else {
+                      pendingAction = action
+                      permissionsLauncher.launch(missing.toTypedArray())
+                  }
+              }
+
+              private fun startListening() {
+                  if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                      toast("Speech recognition indha phone-la illa")
+                      return
+                  }
+                  recognizer?.destroy()
+                  recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+                      setRecognitionListener(object : RecognitionListener {
+                          override fun onReadyForSpeech(params: Bundle?) {
+                              resultText.text = "Pesunga..."
+                          }
+                          override fun onBeginningOfSpeech() {}
+                          override fun onRmsChanged(rmsdB: Float) {}
+                          override fun onBufferReceived(buffer: ByteArray?) {}
+                          override fun onEndOfSpeech() {}
+                          override fun onPartialResults(partialResults: Bundle?) {}
+                          override fun onEvent(eventType: Int, params: Bundle?) {}
+
+                          override fun onError(error: Int) {
+                              resultText.text = "Speech error code: $error. Marubadiyum try pannunga."
+                          }
+
+                          override fun onResults(results: Bundle?) {
+                              val text = results
+                                  ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                                  ?.firstOrNull()
+                              if (text.isNullOrBlank()) {
+                                  resultText.text = "Edhuvum kekkala. Marubadiyum try pannunga."
+                              } else {
+                                  handleCommand(text.trim())
+                              }
+                          }
+                      })
+                  }
+
+                  val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
+                      putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                  }
+                  recognizer?.startListening(intent)
+              }
+
+              private fun handleCommand(text: String) {
+                  for (pattern in commandPatterns) {
+                      val match = pattern.find(text) ?: continue
+                      val name = match.groupValues[1].trim()
+                      val message = match.groupValues[2].trim()
+                      nameInput.setText(name)
+                      messageInput.setText(message)
+                      resultText.text = "Heard: $text"
+                      sendToWhatsApp(name, message)
+                      return
+                  }
+                  resultText.text = "Purila: \"$text\"\nExample: message Amma saying I will be late"
+              }
+
+              private fun sendToWhatsApp(name: String, message: String) {
                   if (name.isEmpty() || message.isEmpty()) {
-                      toast("Name-um message-um type pannunga")
+                      toast("Name-um message-um venum")
                       return
                   }
 
@@ -298,7 +395,6 @@ jobs:
                       return
                   }
 
-                  resultText.text = "Found: $number"
                   AutoSend.request()
                   openWhatsAppChat(number, message)
               }
@@ -343,6 +439,11 @@ jobs:
                       AutoSend.pending = false
                       toast("WhatsApp install aagala")
                   }
+              }
+
+              override fun onDestroy() {
+                  recognizer?.destroy()
+                  super.onDestroy()
               }
 
               private fun toast(msg: String) =
