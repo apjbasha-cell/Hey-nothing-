@@ -25,6 +25,8 @@ jobs:
       - name: Create project files
         run: |
           mkdir -p app/src/main/java/com/example/heynothing
+          mkdir -p app/src/main/res/xml
+          mkdir -p app/src/main/res/values
 
           cat > settings.gradle.kts <<'EOF'
           pluginManagement {
@@ -89,6 +91,25 @@ jobs:
           }
           EOF
 
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="accessibility_desc">WhatsApp-la Send button-ah thaanaaga tap panna use aagum.</string>
+          </resources>
+          EOF
+
+          cat > app/src/main/res/xml/accessibility_config.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowContentChanged|typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagReportViewIds"
+              android:canRetrieveWindowContent="true"
+              android:notificationTimeout="200"
+              android:packageNames="com.whatsapp,com.whatsapp.w4b"
+              android:description="@string/accessibility_desc" />
+          EOF
+
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
@@ -98,6 +119,7 @@ jobs:
               <application
                   android:label="Hey Nothing"
                   android:theme="@style/Theme.AppCompat.Light.DarkActionBar">
+
                   <activity
                       android:name=".MainActivity"
                       android:exported="true">
@@ -106,9 +128,88 @@ jobs:
                           <category android:name="android.intent.category.LAUNCHER" />
                       </intent-filter>
                   </activity>
+
+                  <service
+                      android:name=".AutoSendService"
+                      android:exported="false"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+
               </application>
 
           </manifest>
+          EOF
+
+          cat > app/src/main/java/com/example/heynothing/AutoSendService.kt <<'EOF'
+          package com.example.heynothing
+
+          import android.accessibilityservice.AccessibilityService
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityNodeInfo
+
+          object AutoSend {
+              @Volatile var pending = false
+              @Volatile var requestedAt = 0L
+
+              fun request() {
+                  requestedAt = System.currentTimeMillis()
+                  pending = true
+              }
+          }
+
+          class AutoSendService : AccessibilityService() {
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+                  if (!AutoSend.pending) return
+
+                  // 15 seconds-kulla Send button kidaikkalana give up
+                  if (System.currentTimeMillis() - AutoSend.requestedAt > 15000) {
+                      AutoSend.pending = false
+                      return
+                  }
+
+                  val pkg = event?.packageName?.toString() ?: return
+                  if (!pkg.startsWith("com.whatsapp")) return
+
+                  val root = rootInActiveWindow ?: return
+                  val sendButton = findSendButton(root) ?: return
+
+                  if (sendButton.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                      AutoSend.pending = false
+                  }
+              }
+
+              private fun findSendButton(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+                  for (id in listOf("com.whatsapp:id/send", "com.whatsapp.w4b:id/send")) {
+                      val byId = root.findAccessibilityNodeInfosByViewId(id)
+                      if (!byId.isNullOrEmpty()) return byId[0]
+                  }
+                  return findByDescription(root)
+              }
+
+              private fun findByDescription(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+                  val desc = node.contentDescription?.toString()
+                  if (desc != null && desc.equals("Send", ignoreCase = true) && node.isClickable) {
+                      return node
+                  }
+                  for (i in 0 until node.childCount) {
+                      val child = node.getChild(i) ?: continue
+                      val found = findByDescription(child)
+                      if (found != null) return found
+                  }
+                  return null
+              }
+
+              override fun onInterrupt() {
+                  AutoSend.pending = false
+              }
+          }
           EOF
 
           cat > app/src/main/java/com/example/heynothing/MainActivity.kt <<'EOF'
@@ -121,6 +222,7 @@ jobs:
           import android.net.Uri
           import android.os.Bundle
           import android.provider.ContactsContract
+          import android.provider.Settings
           import android.view.ViewGroup
           import android.widget.Button
           import android.widget.EditText
@@ -156,16 +258,18 @@ jobs:
                   }
                   nameInput = EditText(this).apply { hint = "Contact name (e.g. Amma)" }
                   messageInput = EditText(this).apply { hint = "Message" }
-                  val button = Button(this).apply { text = "Open WhatsApp" }
+                  val sendButton = Button(this).apply { text = "Send on WhatsApp" }
+                  val accessButton = Button(this).apply { text = "Enable Auto-send (one time)" }
                   resultText = TextView(this)
 
                   layout.addView(nameInput)
                   layout.addView(messageInput)
-                  layout.addView(button)
+                  layout.addView(sendButton)
+                  layout.addView(accessButton)
                   layout.addView(resultText)
                   setContentView(layout)
 
-                  button.setOnClickListener {
+                  sendButton.setOnClickListener {
                       if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS)
                           == PackageManager.PERMISSION_GRANTED
                       ) {
@@ -173,6 +277,10 @@ jobs:
                       } else {
                           permissionLauncher.launch(Manifest.permission.READ_CONTACTS)
                       }
+                  }
+
+                  accessButton.setOnClickListener {
+                      startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                   }
               }
 
@@ -191,6 +299,7 @@ jobs:
                   }
 
                   resultText.text = "Found: $number"
+                  AutoSend.request()
                   openWhatsAppChat(number, message)
               }
 
@@ -231,6 +340,7 @@ jobs:
                   try {
                       startActivity(intent)
                   } catch (e: ActivityNotFoundException) {
+                      AutoSend.pending = false
                       toast("WhatsApp install aagala")
                   }
               }
