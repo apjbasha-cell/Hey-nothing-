@@ -55,7 +55,7 @@ jobs:
 
           cat > gradle.properties <<'EOF'
           android.useAndroidX=true
-          org.gradle.jvmargs=-Xmx2g
+          org.gradle.jvmargs=-Xmx3g
           EOF
 
           cat > app/build.gradle.kts <<'EOF'
@@ -88,6 +88,8 @@ jobs:
           dependencies {
               implementation("androidx.core:core-ktx:1.12.0")
               implementation("androidx.appcompat:appcompat:1.6.1")
+              implementation("net.java.dev.jna:jna:5.13.0@aar")
+              implementation("com.alphacephei:vosk-android:0.3.47")
           }
           EOF
 
@@ -116,6 +118,10 @@ jobs:
 
               <uses-permission android:name="android.permission.READ_CONTACTS" />
               <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
               <queries>
                   <intent>
@@ -135,6 +141,11 @@ jobs:
                           <category android:name="android.intent.category.LAUNCHER" />
                       </intent-filter>
                   </activity>
+
+                  <service
+                      android:name=".VoiceService"
+                      android:exported="false"
+                      android:foregroundServiceType="microphone" />
 
                   <service
                       android:name=".AutoSendService"
@@ -218,220 +229,43 @@ jobs:
           }
           EOF
 
-          cat > app/src/main/java/com/example/heynothing/MainActivity.kt <<'EOF'
+          cat > app/src/main/java/com/example/heynothing/Core.kt <<'EOF'
           package com.example.heynothing
 
-          import android.Manifest
           import android.content.ActivityNotFoundException
+          import android.content.Context
           import android.content.Intent
-          import android.content.pm.PackageManager
           import android.net.Uri
-          import android.os.Bundle
           import android.provider.ContactsContract
-          import android.provider.Settings
-          import android.speech.RecognitionListener
-          import android.speech.RecognizerIntent
-          import android.speech.SpeechRecognizer
-          import android.view.ViewGroup
-          import android.widget.Button
-          import android.widget.EditText
-          import android.widget.LinearLayout
-          import android.widget.TextView
-          import android.widget.Toast
-          import androidx.activity.result.contract.ActivityResultContracts
-          import androidx.appcompat.app.AlertDialog
-          import androidx.appcompat.app.AppCompatActivity
-          import androidx.core.content.ContextCompat
 
-          class MainActivity : AppCompatActivity() {
+          data class ContactMatch(val name: String, val number: String)
 
-              private data class ContactMatch(val name: String, val number: String)
+          data class ParsedCommand(val name: String, val message: String)
 
-              private lateinit var nameInput: EditText
-              private lateinit var messageInput: EditText
-              private lateinit var resultText: TextView
+          object Contacts {
 
-              private var recognizer: SpeechRecognizer? = null
-              private var pendingAction: (() -> Unit)? = null
-
-              private val commandPatterns = listOf(
-                  Regex("^(?:send )?(?:a )?(?:message|text|whatsapp) to (.+?) (?:saying|that|says) (.+)$", RegexOption.IGNORE_CASE),
-                  Regex("^(?:message|text|whatsapp) (.+?) (?:saying|that|says) (.+)$", RegexOption.IGNORE_CASE),
-                  Regex("^tell (\\S+) (?:that )?(.+)$", RegexOption.IGNORE_CASE)
-              )
-
-              private val permissionsLauncher =
-                  registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
-                      if (grants.values.all { it }) pendingAction?.invoke()
-                      else toast("Contacts + Mic permission venum")
-                      pendingAction = null
-                  }
-
-              override fun onCreate(savedInstanceState: Bundle?) {
-                  super.onCreate(savedInstanceState)
-
-                  val layout = LinearLayout(this).apply {
-                      orientation = LinearLayout.VERTICAL
-                      setPadding(48, 96, 48, 48)
-                      layoutParams = ViewGroup.LayoutParams(
-                          ViewGroup.LayoutParams.MATCH_PARENT,
-                          ViewGroup.LayoutParams.MATCH_PARENT
-                      )
-                  }
-                  nameInput = EditText(this).apply { hint = "Contact name (e.g. Amma)" }
-                  messageInput = EditText(this).apply { hint = "Message" }
-                  val sendButton = Button(this).apply { text = "Send on WhatsApp" }
-                  val micButton = Button(this).apply { text = "Speak command" }
-                  val accessButton = Button(this).apply { text = "Enable Auto-send (one time)" }
-                  resultText = TextView(this).apply {
-                      text = "Example: message Amma saying I will be late"
-                  }
-
-                  layout.addView(nameInput)
-                  layout.addView(messageInput)
-                  layout.addView(sendButton)
-                  layout.addView(micButton)
-                  layout.addView(accessButton)
-                  layout.addView(resultText)
-                  setContentView(layout)
-
-                  sendButton.setOnClickListener {
-                      withPermissions {
-                          sendToWhatsApp(
-                              nameInput.text.toString().trim(),
-                              messageInput.text.toString().trim()
-                          )
-                      }
-                  }
-
-                  micButton.setOnClickListener {
-                      withPermissions { startListening() }
-                  }
-
-                  accessButton.setOnClickListener {
-                      startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                  }
+              fun normalizeNumber(raw: String): String {
+                  var digits = raw.filter { it.isDigit() }
+                  if (digits.length == 10) digits = "91$digits"
+                  return digits
               }
 
-              private fun withPermissions(action: () -> Unit) {
-                  val needed = arrayOf(
-                      Manifest.permission.READ_CONTACTS,
-                      Manifest.permission.RECORD_AUDIO
-                  )
-                  val missing = needed.filter {
-                      ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-                  }
-                  if (missing.isEmpty()) {
-                      action()
-                  } else {
-                      pendingAction = action
-                      permissionsLauncher.launch(missing.toTypedArray())
-                  }
-              }
-
-              private fun startListening() {
-                  if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-                      toast("Speech recognition indha phone-la illa")
-                      return
-                  }
-                  recognizer?.destroy()
-                  recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
-                      setRecognitionListener(object : RecognitionListener {
-                          override fun onReadyForSpeech(params: Bundle?) {
-                              resultText.text = "Pesunga..."
-                          }
-                          override fun onBeginningOfSpeech() {}
-                          override fun onRmsChanged(rmsdB: Float) {}
-                          override fun onBufferReceived(buffer: ByteArray?) {}
-                          override fun onEndOfSpeech() {}
-                          override fun onPartialResults(partialResults: Bundle?) {}
-                          override fun onEvent(eventType: Int, params: Bundle?) {}
-
-                          override fun onError(error: Int) {
-                              resultText.text = "Speech error code: $error. Marubadiyum try pannunga."
-                          }
-
-                          override fun onResults(results: Bundle?) {
-                              val text = results
-                                  ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                                  ?.firstOrNull()
-                              if (text.isNullOrBlank()) {
-                                  resultText.text = "Edhuvum kekkala. Marubadiyum try pannunga."
-                              } else {
-                                  handleCommand(text.trim())
-                              }
-                          }
-                      })
-                  }
-
-                  val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                      putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                      putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
-                      putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-                  }
-                  recognizer?.startListening(intent)
-              }
-
-              private fun handleCommand(text: String) {
-                  for (pattern in commandPatterns) {
-                      val match = pattern.find(text) ?: continue
-                      val name = match.groupValues[1].trim()
-                      val message = match.groupValues[2].trim()
-                      nameInput.setText(name)
-                      messageInput.setText(message)
-                      resultText.text = "Heard: $text"
-                      sendToWhatsApp(name, message)
-                      return
-                  }
-                  resultText.text = "Purila: \"$text\"\nExample: message Amma saying I will be late"
-              }
-
-              private fun sendToWhatsApp(name: String, message: String) {
-                  if (name.isEmpty() || message.isEmpty()) {
-                      toast("Name-um message-um venum")
-                      return
-                  }
-
-                  val matches = findContacts(name)
-                  when {
-                      matches.isEmpty() -> resultText.text = "'$name' contact kidaikkala"
-                      matches.size == 1 -> deliver(matches[0], message)
-                      else -> showPicker(matches, message)
-                  }
-              }
-
-              private fun showPicker(matches: List<ContactMatch>, message: String) {
-                  val labels = matches.map { "${it.name}  (${it.number})" }.toTypedArray()
-                  AlertDialog.Builder(this)
-                      .setTitle("Edhu contact?")
-                      .setItems(labels) { _, index -> deliver(matches[index], message) }
-                      .setNegativeButton("Cancel", null)
-                      .show()
-              }
-
-              private fun deliver(contact: ContactMatch, message: String) {
-                  resultText.text = "Sending to: ${contact.name} (${contact.number})"
-                  AutoSend.request()
-                  openWhatsAppChat(contact.number, message)
-              }
-
-              /** Exact name match mudhal, appuram starts-with, appuram contains. */
-              private fun findContacts(query: String): List<ContactMatch> {
-                  val cursor = contentResolver.query(
+              /** Exact name match mudhal, appuram starts-with. strict=false na contains-um. */
+              fun find(context: Context, query: String, strict: Boolean = false): List<ContactMatch> {
+                  val nameCol = ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME
+                  val numCol = ContactsContract.CommonDataKinds.Phone.NUMBER
+                  val cursor = context.contentResolver.query(
                       ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-                      arrayOf(
-                          ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
-                          ContactsContract.CommonDataKinds.Phone.NUMBER
-                      ),
-                      "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?",
+                      arrayOf(nameCol, numCol),
+                      "$nameCol LIKE ?",
                       arrayOf("%$query%"),
                       null
                   ) ?: return emptyList()
 
                   val all = mutableListOf<ContactMatch>()
                   cursor.use {
-                      val nameIdx = it.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
-                      val numIdx = it.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                      val nameIdx = it.getColumnIndexOrThrow(nameCol)
+                      val numIdx = it.getColumnIndexOrThrow(numCol)
                       while (it.moveToNext()) {
                           all.add(
                               ContactMatch(
@@ -451,37 +285,596 @@ jobs:
                   val starts = distinct.filter { it.name.trim().lowercase().startsWith(q) }
                   if (starts.isNotEmpty()) return starts
 
-                  return distinct
+                  return if (strict) emptyList() else distinct
               }
 
-              private fun normalizeNumber(raw: String): String {
-                  var digits = raw.filter { it.isDigit() }
-                  if (digits.length == 10) digits = "91$digits"
-                  return digits
+              /** Voice command-ku: Tamil alias-um try pannum, strict-ah match pannum. */
+              fun resolve(context: Context, spoken: String): List<ContactMatch> {
+                  for (candidate in Commands.nameCandidates(spoken)) {
+                      val found = find(context, candidate, strict = true)
+                      if (found.isNotEmpty()) return found
+                  }
+                  return emptyList()
+              }
+          }
+
+          object Commands {
+
+              private val englishPatterns = listOf(
+                  Regex("^(?:send )?(?:a )?(?:message|text|whatsapp) to (.+?) (?:saying|that|says) (.+)$", RegexOption.IGNORE_CASE),
+                  Regex("^(?:message|text|whatsapp) (.+?) (?:saying|that|says) (.+)$", RegexOption.IGNORE_CASE),
+                  Regex("^(\\S+?)\\s*-?\\s*(?:kku|ku)\\s+(.+?)\\s+(?:nu|nnu|ennu)\\s+(?:message|msg|text)\\s+(?:anuppu|anupu|anuppunga|pannu|send)$", RegexOption.IGNORE_CASE),
+                  Regex("^tell (\\S+) (?:that )?(.+)$", RegexOption.IGNORE_CASE)
+              )
+
+              private val tamilTail = Regex(
+                  "\\s*(?:என்று|என்னு|ன்னு|னு)?\\s*(?:மெசேஜை|மெசேஜ்|மெசேஜ|செய்தியை|செய்தி)?\\s*(?:அனுப்புங்கள்|அனுப்புங்க|அனுப்பவும்|அனுப்பிடு|அனுப்பு)\\s*$"
+              )
+
+              private val tamilSuffix = Regex("(?:வுக்கு|க்கு|ுக்கு|கு)$")
+
+              private val aliases = mapOf(
+                  "அம்மா" to listOf("amma", "mom", "mother", "mummy"),
+                  "அப்பா" to listOf("appa", "dad", "father"),
+                  "மனைவி" to listOf("wife"),
+                  "கணவர்" to listOf("husband"),
+                  "அண்ணா" to listOf("anna", "brother"),
+                  "அக்கா" to listOf("akka", "sister"),
+                  "தம்பி" to listOf("thambi", "thampi"),
+                  "தங்கை" to listOf("thangai")
+              )
+
+              private fun hasTamil(s: String) = s.any { it in '\u0B80'..'\u0BFF' }
+
+              fun parse(text: String): ParsedCommand? {
+                  val t = text.trim()
+                  if (hasTamil(t)) return parseTamil(t)
+                  for (p in englishPatterns) {
+                      val m = p.find(t) ?: continue
+                      val name = m.groupValues[1].trim()
+                      val msg = m.groupValues[2].trim()
+                      if (name.isNotEmpty() && msg.isNotEmpty()) return ParsedCommand(name, msg)
+                  }
+                  return null
               }
 
-              private fun openWhatsAppChat(number: String, message: String) {
+              private fun parseTamil(t: String): ParsedCommand? {
+                  val body = tamilTail.replace(t, "").trim()
+                  val space = body.indexOf(' ')
+                  if (space <= 0) return null
+                  val name = body.substring(0, space)
+                  val msg = body.substring(space + 1).trim()
+                  return if (msg.isEmpty()) null else ParsedCommand(name, msg)
+              }
+
+              fun nameCandidates(spoken: String): List<String> {
+                  if (!hasTamil(spoken)) return listOf(spoken)
+                  val stem = tamilSuffix.replace(spoken, "")
+                  return (aliases[stem].orEmpty() + stem + spoken).distinct()
+              }
+          }
+
+          object WhatsApp {
+              fun open(context: Context, number: String, message: String): Boolean {
                   val uri = Uri.parse("https://wa.me/$number?text=${Uri.encode(message)}")
                   val intent = Intent(Intent.ACTION_VIEW, uri).apply {
                       setPackage("com.whatsapp")
+                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                   }
-                  try {
-                      startActivity(intent)
+                  return try {
+                      context.startActivity(intent)
+                      true
                   } catch (e: ActivityNotFoundException) {
-                      AutoSend.pending = false
-                      toast("WhatsApp install aagala")
+                      false
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/heynothing/VoiceService.kt <<'EOF'
+          package com.example.heynothing
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.media.AudioManager
+          import android.media.ToneGenerator
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import androidx.core.app.NotificationCompat
+          import org.json.JSONObject
+          import org.vosk.Model
+          import org.vosk.Recognizer
+          import org.vosk.android.SpeechService
+          import java.io.File
+          import java.io.FileOutputStream
+
+          class VoiceService : Service() {
+
+              companion object {
+                  const val ACTION_START = "com.example.heynothing.START"
+                  const val ACTION_STOP = "com.example.heynothing.STOP"
+                  const val ACTION_LISTEN_NOW = "com.example.heynothing.LISTEN_NOW"
+                  private const val CHANNEL_ID = "hey_nothing"
+                  private const val NOTIF_ID = 1
+              }
+
+              private val main = Handler(Looper.getMainLooper())
+              private var model: Model? = null
+              private var loading = false
+              private var wakeService: SpeechService? = null
+              private var commandRecognizer: SpeechRecognizer? = null
+              private var busy = false
+              private var tone: ToneGenerator? = null
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  val channel = NotificationChannel(
+                      CHANNEL_ID, "Hey Nothing", NotificationManager.IMPORTANCE_LOW
+                  )
+                  getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == ACTION_STOP) {
+                      stopForeground(STOP_FOREGROUND_REMOVE)
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  startAsForeground("Hey Nothing start aagudhu...")
+                  if (intent?.action == ACTION_LISTEN_NOW) startCommand() else startWake()
+                  return START_NOT_STICKY
+              }
+
+              // ---------- Notification ----------
+
+              private fun buildNotification(text: String): Notification {
+                  val openIntent = PendingIntent.getActivity(
+                      this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val stopIntent = PendingIntent.getService(
+                      this, 1,
+                      Intent(this, VoiceService::class.java).setAction(ACTION_STOP),
+                      PendingIntent.FLAG_IMMUTABLE
+                  )
+                  return NotificationCompat.Builder(this, CHANNEL_ID)
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .setContentTitle("Hey Nothing")
+                      .setContentText(text)
+                      .setContentIntent(openIntent)
+                      .addAction(0, "Stop", stopIntent)
+                      .setOngoing(true)
+                      .build()
+              }
+
+              private fun startAsForeground(text: String) {
+                  val n = buildNotification(text)
+                  if (Build.VERSION.SDK_INT >= 30) {
+                      startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                  } else {
+                      startForeground(NOTIF_ID, n)
                   }
               }
 
+              private fun updateNotification(text: String) {
+                  getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(text))
+              }
+
+              private fun beep(type: Int) {
+                  try {
+                      if (tone == null) tone = ToneGenerator(AudioManager.STREAM_MUSIC, 80)
+                      tone?.startTone(type, 180)
+                  } catch (e: Exception) {
+                  }
+              }
+
+              // ---------- Wake word (Vosk, offline) ----------
+
+              private fun copyAssetDir(path: String, dest: File) {
+                  val list = assets.list(path) ?: return
+                  if (list.isEmpty()) {
+                      dest.parentFile?.mkdirs()
+                      assets.open(path).use { input ->
+                          FileOutputStream(dest).use { out -> input.copyTo(out) }
+                      }
+                  } else {
+                      dest.mkdirs()
+                      for (name in list) copyAssetDir("$path/$name", File(dest, name))
+                  }
+              }
+
+              private fun loadModel(then: () -> Unit) {
+                  if (loading) return
+                  loading = true
+                  updateNotification("Wake word model load aagudhu (mudhal thadavai konjam time aagum)...")
+                  Thread {
+                      try {
+                          val dir = File(filesDir, "model-en-in")
+                          val marker = File(dir, ".ready")
+                          if (!marker.exists()) {
+                              dir.deleteRecursively()
+                              copyAssetDir("model-en-in", dir)
+                              marker.writeText("ok")
+                          }
+                          val m = Model(dir.absolutePath)
+                          main.post {
+                              model = m
+                              loading = false
+                              then()
+                          }
+                      } catch (t: Throwable) {
+                          main.post {
+                              loading = false
+                              updateNotification("Model error: ${t.message}")
+                          }
+                      }
+                  }.start()
+              }
+
+              private val wakeListener = object : org.vosk.android.RecognitionListener {
+                  override fun onPartialResult(hypothesis: String?) = check(hypothesis)
+                  override fun onResult(hypothesis: String?) = check(hypothesis)
+                  override fun onFinalResult(hypothesis: String?) {}
+                  override fun onError(exception: Exception?) {
+                      stopWake()
+                      updateNotification("Wake error: ${exception?.message}")
+                      main.postDelayed({ startWake() }, 3000)
+                  }
+                  override fun onTimeout() {}
+              }
+
+              private fun check(json: String?) {
+                  if (json == null || busy) return
+                  val text = try {
+                      val o = JSONObject(json)
+                      o.optString("partial", o.optString("text", ""))
+                  } catch (e: Exception) {
+                      ""
+                  }
+                  if (text.contains("nothing")) onWakeWord()
+              }
+
+              private fun startWake() {
+                  if (wakeService != null || busy) return
+                  val m = model
+                  if (m == null) {
+                      loadModel { startWake() }
+                      return
+                  }
+                  try {
+                      val rec = Recognizer(m, 16000.0f, "[\"hey nothing\", \"[unk]\"]")
+                      val svc = SpeechService(rec, 16000.0f)
+                      wakeService = svc
+                      svc.startListening(wakeListener)
+                      updateNotification("\"Hey Nothing\" nu sollunga")
+                  } catch (e: Exception) {
+                      wakeService = null
+                      updateNotification("Mic error: ${e.message}")
+                  }
+              }
+
+              private fun stopWake() {
+                  val svc = wakeService ?: return
+                  wakeService = null
+                  try {
+                      svc.stop()
+                      svc.shutdown()
+                  } catch (e: Exception) {
+                  }
+              }
+
+              private fun onWakeWord() {
+                  busy = true
+                  stopWake()
+                  beep(ToneGenerator.TONE_PROP_BEEP)
+                  main.postDelayed({ startCommand() }, 500)
+              }
+
+              // ---------- Command (Google speech, English / Tamil) ----------
+
+              private fun isTamil() =
+                  getSharedPreferences("prefs", MODE_PRIVATE).getBoolean("tamil", false)
+
+              private fun startCommand() {
+                  busy = true
+                  stopWake()
+                  if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                      resume("Speech service indha phone-la illa")
+                      return
+                  }
+                  commandRecognizer?.destroy()
+                  val sr = SpeechRecognizer.createSpeechRecognizer(this)
+                  commandRecognizer = sr
+                  sr.setRecognitionListener(object : android.speech.RecognitionListener {
+                      override fun onReadyForSpeech(params: Bundle?) {
+                          updateNotification("Pesunga...")
+                      }
+                      override fun onBeginningOfSpeech() {}
+                      override fun onRmsChanged(rmsdB: Float) {}
+                      override fun onBufferReceived(buffer: ByteArray?) {}
+                      override fun onEndOfSpeech() {}
+                      override fun onPartialResults(partialResults: Bundle?) {}
+                      override fun onEvent(eventType: Int, params: Bundle?) {}
+                      override fun onError(error: Int) {
+                          beep(ToneGenerator.TONE_PROP_NACK)
+                          resume("Speech error $error")
+                      }
+                      override fun onResults(results: Bundle?) {
+                          val text = results
+                              ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                              ?.firstOrNull()
+                          if (text.isNullOrBlank()) {
+                              beep(ToneGenerator.TONE_PROP_NACK)
+                              resume("Edhuvum kekkala")
+                          } else {
+                              handleText(text.trim())
+                          }
+                      }
+                  })
+                  val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (isTamil()) "ta-IN" else "en-IN")
+                      putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                  }
+                  sr.startListening(intent)
+              }
+
+              private fun handleText(text: String) {
+                  val parsed = Commands.parse(text)
+                  if (parsed == null) {
+                      beep(ToneGenerator.TONE_PROP_NACK)
+                      resume("Purila: \"$text\"")
+                      return
+                  }
+                  val matches = Contacts.resolve(this, parsed.name)
+                  when {
+                      matches.isEmpty() -> {
+                          beep(ToneGenerator.TONE_PROP_NACK)
+                          resume("'${parsed.name}' contact kidaikkala")
+                      }
+                      matches.size > 1 -> {
+                          beep(ToneGenerator.TONE_PROP_NACK)
+                          resume("Pala contacts match: ${matches.joinToString { it.name }.take(80)}")
+                      }
+                      else -> {
+                          val c = matches[0]
+                          AutoSend.request()
+                          if (WhatsApp.open(this, c.number, parsed.message)) {
+                              beep(ToneGenerator.TONE_PROP_ACK)
+                              resume("Sending to ${c.name}")
+                          } else {
+                              AutoSend.pending = false
+                              beep(ToneGenerator.TONE_PROP_NACK)
+                              resume("WhatsApp install aagala")
+                          }
+                      }
+                  }
+              }
+
+              private fun resume(message: String) {
+                  commandRecognizer?.destroy()
+                  commandRecognizer = null
+                  busy = false
+                  updateNotification(message)
+                  main.postDelayed({ startWake() }, 1500)
+              }
+
               override fun onDestroy() {
-                  recognizer?.destroy()
+                  main.removeCallbacksAndMessages(null)
+                  stopWake()
+                  commandRecognizer?.destroy()
+                  commandRecognizer = null
+                  try {
+                      model?.close()
+                  } catch (e: Exception) {
+                  }
+                  model = null
+                  tone?.release()
+                  tone = null
                   super.onDestroy()
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/heynothing/MainActivity.kt <<'EOF'
+          package com.example.heynothing
+
+          import android.Manifest
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AlertDialog
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.content.ContextCompat
+
+          class MainActivity : AppCompatActivity() {
+
+              private lateinit var nameInput: EditText
+              private lateinit var messageInput: EditText
+              private lateinit var resultText: TextView
+              private lateinit var langButton: Button
+              private var pendingAction: (() -> Unit)? = null
+
+              private val permissionsLauncher =
+                  registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { _ ->
+                      val core = listOf(
+                          Manifest.permission.READ_CONTACTS,
+                          Manifest.permission.RECORD_AUDIO
+                      ).all { granted(it) }
+                      if (core) pendingAction?.invoke() else toast("Contacts + Mic permission venum")
+                      pendingAction = null
+                  }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val layout = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(48, 96, 48, 48)
+                  }
+                  val scroll = ScrollView(this).apply {
+                      layoutParams = ViewGroup.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.MATCH_PARENT
+                      )
+                      addView(layout)
+                  }
+
+                  addButton(layout, "Start Hey Nothing") {
+                      withPermissions { startVoice(VoiceService.ACTION_START) }
+                  }
+                  addButton(layout, "Stop listening") {
+                      stopService(Intent(this, VoiceService::class.java))
+                      resultText.text = "Stopped"
+                  }
+                  addButton(layout, "Test voice command (wake word illama)") {
+                      withPermissions { startVoice(VoiceService.ACTION_LISTEN_NOW) }
+                  }
+                  langButton = addButton(layout, langLabel()) {
+                      val prefs = getSharedPreferences("prefs", MODE_PRIVATE)
+                      prefs.edit().putBoolean("tamil", !prefs.getBoolean("tamil", false)).apply()
+                      langButton.text = langLabel()
+                  }
+
+                  addButton(layout, "Setup 1: Enable Auto-send (Accessibility)") {
+                      startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                  }
+                  addButton(layout, "Setup 2: Allow display over other apps") {
+                      startActivity(
+                          Intent(
+                              Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                              Uri.parse("package:$packageName")
+                          )
+                      )
+                  }
+                  addButton(layout, "Setup 3: Battery - don't optimize") {
+                      startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                  }
+
+                  nameInput = EditText(this).apply { hint = "Manual: contact name" }
+                  messageInput = EditText(this).apply { hint = "Manual: message" }
+                  layout.addView(nameInput)
+                  layout.addView(messageInput)
+                  addButton(layout, "Send on WhatsApp (manual)") {
+                      withPermissions { manualSend() }
+                  }
+
+                  resultText = TextView(this).apply {
+                      text = "Example: message Wife saying I will be late"
+                  }
+                  layout.addView(resultText)
+
+                  setContentView(scroll)
+              }
+
+              private fun addButton(parent: LinearLayout, label: String, onClick: () -> Unit): Button {
+                  val b = Button(this).apply {
+                      text = label
+                      setOnClickListener { onClick() }
+                  }
+                  parent.addView(b)
+                  return b
+              }
+
+              private fun isTamil() =
+                  getSharedPreferences("prefs", MODE_PRIVATE).getBoolean("tamil", false)
+
+              private fun langLabel() =
+                  if (isTamil()) "Language: Tamil (tap to switch)" else "Language: English (tap to switch)"
+
+              private fun granted(permission: String) =
+                  ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+
+              private fun withPermissions(action: () -> Unit) {
+                  val needed = buildList {
+                      add(Manifest.permission.READ_CONTACTS)
+                      add(Manifest.permission.RECORD_AUDIO)
+                      if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
+                  }
+                  val missing = needed.filter { !granted(it) }
+                  if (missing.isEmpty()) {
+                      action()
+                  } else {
+                      pendingAction = action
+                      permissionsLauncher.launch(missing.toTypedArray())
+                  }
+              }
+
+              private fun startVoice(action: String) {
+                  ContextCompat.startForegroundService(
+                      this,
+                      Intent(this, VoiceService::class.java).setAction(action)
+                  )
+                  resultText.text =
+                      if (action == VoiceService.ACTION_LISTEN_NOW) "Pesunga..." else "Listening start aachu. \"Hey Nothing\" nu sollunga."
+              }
+
+              private fun manualSend() {
+                  val name = nameInput.text.toString().trim()
+                  val message = messageInput.text.toString().trim()
+                  if (name.isEmpty() || message.isEmpty()) {
+                      toast("Name-um message-um venum")
+                      return
+                  }
+                  val matches = Contacts.find(this, name)
+                  when {
+                      matches.isEmpty() -> resultText.text = "'$name' contact kidaikkala"
+                      matches.size == 1 -> deliver(matches[0], message)
+                      else -> {
+                          val labels = matches.map { "${it.name}  (${it.number})" }.toTypedArray()
+                          AlertDialog.Builder(this)
+                              .setTitle("Edhu contact?")
+                              .setItems(labels) { _, index -> deliver(matches[index], message) }
+                              .setNegativeButton("Cancel", null)
+                              .show()
+                      }
+                  }
+              }
+
+              private fun deliver(contact: ContactMatch, message: String) {
+                  resultText.text = "Sending to: ${contact.name} (${contact.number})"
+                  AutoSend.request()
+                  if (!WhatsApp.open(this, contact.number, message)) {
+                      AutoSend.pending = false
+                      toast("WhatsApp install aagala")
+                  }
               }
 
               private fun toast(msg: String) =
                   Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
           }
           EOF
+
+      - name: Download wake word model
+        run: |
+          mkdir -p app/src/main/assets
+          curl -fL --retry 3 -o model.zip https://alphacephei.com/vosk/models/vosk-model-small-en-in-0.4.zip
+          unzip -q model.zip -d model_tmp
+          inner=$(ls model_tmp | head -n1)
+          mv "model_tmp/$inner" app/src/main/assets/model-en-in
+          ls app/src/main/assets/model-en-in
 
       - name: Build debug APK
         run: gradle assembleDebug --no-daemon
