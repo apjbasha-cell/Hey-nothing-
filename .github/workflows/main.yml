@@ -239,10 +239,13 @@ jobs:
           import android.widget.TextView
           import android.widget.Toast
           import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AlertDialog
           import androidx.appcompat.app.AppCompatActivity
           import androidx.core.content.ContextCompat
 
           class MainActivity : AppCompatActivity() {
+
+              private data class ContactMatch(val name: String, val number: String)
 
               private lateinit var nameInput: EditText
               private lateinit var messageInput: EditText
@@ -389,17 +392,31 @@ jobs:
                       return
                   }
 
-                  val number = findNumberByName(name)
-                  if (number == null) {
-                      resultText.text = "'$name' contact kidaikkala"
-                      return
+                  val matches = findContacts(name)
+                  when {
+                      matches.isEmpty() -> resultText.text = "'$name' contact kidaikkala"
+                      matches.size == 1 -> deliver(matches[0], message)
+                      else -> showPicker(matches, message)
                   }
-
-                  AutoSend.request()
-                  openWhatsAppChat(number, message)
               }
 
-              private fun findNumberByName(name: String): String? {
+              private fun showPicker(matches: List<ContactMatch>, message: String) {
+                  val labels = matches.map { "${it.name}  (${it.number})" }.toTypedArray()
+                  AlertDialog.Builder(this)
+                      .setTitle("Edhu contact?")
+                      .setItems(labels) { _, index -> deliver(matches[index], message) }
+                      .setNegativeButton("Cancel", null)
+                      .show()
+              }
+
+              private fun deliver(contact: ContactMatch, message: String) {
+                  resultText.text = "Sending to: ${contact.name} (${contact.number})"
+                  AutoSend.request()
+                  openWhatsAppChat(contact.number, message)
+              }
+
+              /** Exact name match mudhal, appuram starts-with, appuram contains. */
+              private fun findContacts(query: String): List<ContactMatch> {
                   val cursor = contentResolver.query(
                       ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
                       arrayOf(
@@ -407,19 +424,34 @@ jobs:
                           ContactsContract.CommonDataKinds.Phone.NUMBER
                       ),
                       "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?",
-                      arrayOf("%$name%"),
+                      arrayOf("%$query%"),
                       null
-                  ) ?: return null
+                  ) ?: return emptyList()
 
+                  val all = mutableListOf<ContactMatch>()
                   cursor.use {
-                      if (it.moveToFirst()) {
-                          val raw = it.getString(
-                              it.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                      val nameIdx = it.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
+                      val numIdx = it.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                      while (it.moveToNext()) {
+                          all.add(
+                              ContactMatch(
+                                  it.getString(nameIdx) ?: "",
+                                  normalizeNumber(it.getString(numIdx) ?: "")
+                              )
                           )
-                          return normalizeNumber(raw)
                       }
                   }
-                  return null
+
+                  val distinct = all.filter { it.number.isNotEmpty() }.distinctBy { it.number }
+                  val q = query.trim().lowercase()
+
+                  val exact = distinct.filter { it.name.trim().lowercase() == q }
+                  if (exact.isNotEmpty()) return exact
+
+                  val starts = distinct.filter { it.name.trim().lowercase().startsWith(q) }
+                  if (starts.isNotEmpty()) return starts
+
+                  return distinct
               }
 
               private fun normalizeNumber(raw: String): String {
